@@ -28,13 +28,22 @@ await app.inject({ method: 'POST', url: '/api/call', headers: h, payload: { call
 await app.inject({ method: 'POST', url: '/api/call', headers: h, payload: { stage: 'follow_up' } });
 assert.deepEqual(app.hub.snapshot().prep, { callId: ID_A, callType: 'other', stage: 'follow_up' });
 
-// 3. The call starts and uses them, not the nearest booking.
+// 3a. A test call where nobody speaks doesn't use up the choices.
+await app.hub.start('stream-0', 'meeting-test');
+app.hub.end('stream-0');
+assert.equal(app.hub.snapshot().prep?.callId, ID_A);
+
+// 3b. The call starts on two Zoom streams; both use the choices, not the nearest booking.
 await app.hub.start('stream-1', 'meeting-1');
+await app.hub.start('stream-1b', 'meeting-1');
+const said = { kind: 'transcript', speaker: 'David Bevan', speakerId: 1, text: 'Hello', sourceTs: null } as const;
+app.hub.handle('stream-1b', said);
 const b = app.hub.snapshot().session!.bundle as any;
+assert.equal(app.hub.current()!.streamId, 'stream-1b');
 assert.equal(b.callId, ID_A);
 assert.equal(b.callType, 'other');
 assert.equal(b.stage, 'follow_up');
-assert.equal(app.hub.snapshot().prep, null);
+assert.equal(app.hub.snapshot().prep, null, 'used up once someone speaks');
 
 // 4. During the call, changes apply straight away.
 r = await app.inject({ method: 'POST', url: '/api/call', headers: h, payload: { stage: 'first' } });
@@ -43,8 +52,10 @@ assert.equal((app.hub.snapshot().session!.bundle as any).stage, 'first');
 
 // 5. "None" before a call means generic framework, not the nearest booking.
 app.hub.end('stream-1');
+app.hub.end('stream-1b');
 await app.inject({ method: 'POST', url: '/api/call', headers: h, payload: { callId: null } });
 await app.hub.start('stream-2', 'meeting-2');
+app.hub.handle('stream-2', said);
 assert.equal((app.hub.snapshot().session!.bundle as any).callId, null);
 
 // 6. With nothing picked, the nearest booking is used as before.

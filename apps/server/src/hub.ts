@@ -17,7 +17,12 @@ interface Live {
   feedback: Record<string, string>;
   stats: Record<string, number>;
   ended: boolean;
+  /** The pre-call choices this session was set up with, if any. */
+  fromPrep: Prep | null;
+  heardSpeech: boolean;
 }
+
+type Prep = { callId?: string | null; callType?: CallType; stage?: CallStage; at: number };
 
 const EMPTY_BUNDLE = (callType: CallType = 'sme_discovery'): PlaybookBundle => ({
   callId: null,
@@ -42,7 +47,12 @@ export class Hub {
    * Choices made on the page before the call starts: booking (null = none), call type, stage.
    * Used by the next session that starts within 3 hours.
    */
-  private prep: { callId?: string | null; callType?: CallType; stage?: CallStage; at: number } | null = null;
+  private prep: Prep | null = null;
+  /**
+   * Which pre-call choices each Zoom meeting started with. Zoom often opens two streams for one
+   * meeting, and both must get the same booking, not just the first to start.
+   */
+  private prepByMeeting = new Map<string, Prep>();
 
   preselectCall(callId: string) {
     this.setPrep({ callId });
@@ -128,6 +138,15 @@ export class Hub {
         this.currentId = streamId;
         this.broadcast('snapshot', this.snapshot());
       }
+      // The pre-call choices are used up only once someone actually speaks, so a test call or
+      // an empty stream doesn't swallow the booking picked for the real call.
+      if (!live.heardSpeech) {
+        live.heardSpeech = true;
+        if (live.fromPrep && this.prep === live.fromPrep) {
+          this.prep = null;
+          this.broadcast('snapshot', this.snapshot());
+        }
+      }
       live.session.addUtterance(e.speaker, e.text);
     }
     if (e.kind === 'active_speaker') live.session.noteActiveSpeaker(e.speaker);
@@ -154,6 +173,8 @@ export class Hub {
       feedback: {},
       stats: {},
       ended: false,
+      fromPrep: null,
+      heardSpeech: false,
       session: new CoachSession(bundle, {
         cueModel: this.models.cue,
         stateModel: this.models.state,
@@ -171,8 +192,11 @@ export class Hub {
       let loaded: PlaybookBundle;
       try {
         live.candidates = await this.playbooks.candidatesNear(new Date(startedAt));
-        const prep = this.freshPrep();
-        this.prep = null;
+        const prep = this.prepByMeeting.get(meetingUuid) ?? this.freshPrep();
+        if (prep) {
+          this.prepByMeeting.set(meetingUuid, prep);
+          live.fromPrep = prep;
+        }
         const chosen = prep && prep.callId !== undefined ? prep.callId : live.candidates[0]?.id;
         loaded = chosen ? await this.playbooks.load(chosen) : EMPTY_BUNDLE();
         if (prep?.callType) loaded = { ...loaded, callType: prep.callType };
@@ -207,7 +231,10 @@ export class Hub {
     });
     if (streamId === this.currentId) this.broadcast('ended', { streamId });
     // Keep ended sessions for an hour so the page can still show the last call.
-    setTimeout(() => this.sessions.delete(streamId), 60 * 60_000).unref();
+    setTimeout(() => {
+      this.sessions.delete(streamId);
+      if (![...this.sessions.values()].some((s) => s.meetingUuid === live.meetingUuid)) this.prepByMeeting.delete(live.meetingUuid);
+    }, 60 * 60_000).unref();
   }
 
   feedback(cueId: string, label: string) {
@@ -237,7 +264,8 @@ export class Hub {
     else if (callId && this.playbooks) bundle = await this.playbooks.load(callId);
     if (callType) bundle = { ...bundle, callType };
     if (stage) bundle = { ...bundle, stage };
-    live.session.setBundle(bundle);
+    // Every live stream of this meeting, in case Zoom moves the transcript to the other one.
+    for (const s of this.sessions.values()) if (s.meetingUuid === live.meetingUuid && !s.ended) s.session.setBundle(bundle);
     live.log.write({ kind: 'call_picked', callId, callType: bundle.callType, stage: bundle.stage });
     this.broadcast('snapshot', this.snapshot());
     return true;
