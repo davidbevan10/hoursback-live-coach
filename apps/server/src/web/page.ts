@@ -126,7 +126,7 @@ async function loadBookings() {
   const all = [...(S.candidates || []), ...recent].filter((c) => !seen.has(c.id) && seen.add(c.id));
   const cur = S.prep ? S.prep.callId : (S.bundle && S.bundle.callId);
   $('booking').innerHTML = '<option value="">None (generic framework)</option>' + all.map((c) =>
-    '<option value="' + c.id + '"' + (c.id === cur ? ' selected' : '') + '>' + esc(c.label) + (c.scheduledAt ? ' - ' + new Date(c.scheduledAt).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '') + (c.hasPlaybook ? '' : ' (no playbook)') + '</option>').join('');
+    '<option value="' + c.id + '"' + (c.id === cur ? ' selected' : '') + '>' + esc(c.label) + (c.scheduledAt ? ' - ' + new Date(c.scheduledAt).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '') + (c.playbookToday ? ' - playbook added today' : c.hasPlaybook ? '' : ' (no playbook)') + '</option>').join('');
   if (!S.bundle || S.prep) showPrep();
 }
 

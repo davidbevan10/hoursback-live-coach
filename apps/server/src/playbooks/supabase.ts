@@ -12,6 +12,9 @@ import { guessCallType, guessSector, type CallCandidate, type CallStage, type Pl
  * Mac and in git have no link to a booking, so a playbook must be stored on the row
  * (store-prospect-doc skill) for the coach to see it.
  */
+const PLAYBOOK_DOC = `(d.kind = 'playbook' or (d.kind in ('analysis', 'other') and d.title ilike '%playbook%'))`;
+/** A playbook stored in the last day: the call it was written for is probably today, whatever date the booking says. */
+const PLAYBOOK_TODAY = `exists (select 1 from prospect_documents d where d.prospect_call_id = p.id and ${PLAYBOOK_DOC} and d.created_at > now() - interval '24 hours')`;
 const HAS_PLAYBOOK = `exists (select 1 from prospect_documents d where d.prospect_call_id = p.id and (d.kind = 'playbook' or (d.kind in ('analysis', 'other') and d.title ilike '%playbook%'))) as has_playbook`;
 
 /** The person's name and business from the CRM contact, falling back to what's on the booking. */
@@ -26,7 +29,7 @@ export class SupabasePlaybookSource implements PlaybookSource {
   /** Run a booking-list query with contact names, or without them if that table isn't granted. */
   private async bookings(where: string, order: string, params: unknown[]) {
     const sql = (withContacts: boolean) =>
-      `select p.id, p.scheduled_at, ${withContacts ? LABEL_WITH_CONTACT : LABEL_BOOKING_ONLY}, ${HAS_PLAYBOOK}
+      `select p.id, p.scheduled_at, ${withContacts ? LABEL_WITH_CONTACT : LABEL_BOOKING_ONLY}, ${HAS_PLAYBOOK}, ${PLAYBOOK_TODAY} as playbook_today
          from prospect_calls p ${withContacts ? 'left join contacts c on c.id = p.contact_id' : ''}
         where ${where} order by ${order}`;
     if (this.contactsReadable) {
@@ -83,13 +86,27 @@ export class SupabasePlaybookSource implements PlaybookSource {
       `abs(extract(epoch from (p.scheduled_at - $1::timestamptz))) limit 5`,
       [at.toISOString(), this.windowBeforeMin, this.windowAfterMin],
     );
-    return rows.map((r) => ({ id: r.id, label: r.label, scheduledAt: r.scheduled_at?.toISOString?.() ?? null, hasPlaybook: r.has_playbook }));
+    return rows.map(toCandidate);
   }
 
-  /** Bookings for the manual picker on the coach page: last 14 days and upcoming, nearest to now first. */
-  async recent(limit = 15): Promise<CallCandidate[]> {
-    const rows = await this.bookings(`p.scheduled_at > now() - interval '14 days'`, `abs(extract(epoch from (p.scheduled_at - now()))) limit $1`, [limit]);
-    return rows.map((r) => ({ id: r.id, label: r.label, scheduledAt: r.scheduled_at?.toISOString?.() ?? null, hasPlaybook: r.has_playbook }));
+  /**
+   * Bookings for the manual picker on the coach page. Any booking with a playbook added in the
+   * last day comes first (a follow-up often has no booking of its own, so its playbook goes on
+   * the last one), then the last 30 days and upcoming, nearest to now first.
+   */
+  async recent(limit = 20): Promise<CallCandidate[]> {
+    const rows = await this.bookings(
+      `p.scheduled_at > now() - interval '30 days' or ${PLAYBOOK_TODAY}`,
+      `${PLAYBOOK_TODAY} desc, abs(extract(epoch from (coalesce(p.scheduled_at, now()) - now()))) limit $1`,
+      [limit],
+    );
+    return rows.map(toCandidate);
+  }
+
+  /** Bookings with a playbook added in the last day, newest playbook first. */
+  async playbooksToday(): Promise<CallCandidate[]> {
+    const rows = await this.bookings(PLAYBOOK_TODAY, `(select max(d.created_at) from prospect_documents d where d.prospect_call_id = p.id and ${PLAYBOOK_DOC}) desc limit 5`, []);
+    return rows.map(toCandidate);
   }
 
   async load(callId: string): Promise<PlaybookBundle> {
@@ -143,6 +160,10 @@ export class SupabasePlaybookSource implements PlaybookSource {
       research: research ? { title: research.title, html: research.content_html } : null,
     });
   }
+}
+
+function toCandidate(r: any): CallCandidate {
+  return { id: r.id, label: r.label, scheduledAt: r.scheduled_at?.toISOString?.() ?? null, hasPlaybook: r.has_playbook, playbookToday: r.playbook_today };
 }
 
 export interface RawCallMaterial {

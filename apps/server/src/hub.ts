@@ -197,6 +197,12 @@ export class Hub {
           this.prepByMeeting.set(meetingUuid, prep);
           live.fromPrep = prep;
         }
+        // No pick and no booking near the call time: if exactly one booking had a playbook added
+        // today, that's almost certainly this call (a follow-up booked outside Cal).
+        if (!(prep && prep.callId !== undefined) && live.candidates.length === 0 && this.playbooks.playbooksToday) {
+          const today = await this.playbooks.playbooksToday();
+          if (today.length === 1) live.candidates = today;
+        }
         const chosen = prep && prep.callId !== undefined ? prep.callId : live.candidates[0]?.id;
         loaded = chosen ? await this.playbooks.load(chosen) : EMPTY_BUNDLE();
         if (prep?.callType) loaded = { ...loaded, callType: prep.callType };

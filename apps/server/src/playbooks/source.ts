@@ -16,6 +16,8 @@ export interface CallCandidate {
   label: string;
   scheduledAt: string | null;
   hasPlaybook: boolean;
+  /** A playbook was added to this booking in the last day. */
+  playbookToday?: boolean;
 }
 
 /** Everything the cue engine is grounded in for one call. */
@@ -37,6 +39,8 @@ export interface PlaybookSource {
   /** Bookings whose scheduled time is near `at`, nearest first. */
   candidatesNear(at: Date): Promise<CallCandidate[]>;
   load(callId: string): Promise<PlaybookBundle>;
+  /** Bookings with a playbook added in the last day (optional). */
+  playbooksToday?(): Promise<CallCandidate[]>;
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
