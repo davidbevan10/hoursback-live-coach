@@ -5,7 +5,7 @@ import type { CallState, Cue } from './schema.js';
  * The system prompt is split in two blocks so the big, stable one (rules + playbooks) is
  * prompt-cached for the whole call and each cue call only pays for the new transcript.
  */
-export function systemBlocks(bundle: PlaybookBundle, hostName: string): { rules: string; grounding: string } {
+export function systemBlocks(bundle: PlaybookBundle, hostName: string, learned?: string): { rules: string; grounding: string } {
   const rules = `You are a silent sales coach for ${hostName}, founder of HoursBack (UK). You watch the live transcript of his Zoom call and, only when it would genuinely help, suggest ONE short cue he can glance at on a second screen.
 
 Rules:
@@ -35,6 +35,9 @@ For "none", leave the text fields empty and set confidence to 0.`;
       ? `# CALL STAGE: FIRST CALL with this person. Build trust and explore. Do not press for named contacts, intros, budgets or commitments; ask for any one of these at most once, late, and only after they have shown interest.`
       : `# CALL STAGE: FOLLOW-UP with someone David has spoken to before. Asking directly for names, intros, decisions and next steps is appropriate.`,
   );
+  if (learned) {
+    sections.push(`# LEARNED FROM DAVID'S CALL REVIEWS (approved by him; these refine the rules and pitfalls; cite a "## " heading here as playbook_ref when one applies)\n\n${learned}`);
+  }
   sections.push(`# GENERIC FRAMEWORK (Layer 1, call type: ${bundle.callType})\n\n${layer1Text(bundle.callType, bundle.sector)}`);
   if (bundle.prospectPlaybook) {
     sections.push(`# PROSPECT PLAYBOOK (Layer 2) - "${bundle.prospectPlaybook.title}". Where it disagrees with the generic framework, this wins.\n\n${bundle.prospectPlaybook.text}`);

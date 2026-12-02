@@ -16,6 +16,10 @@ export function openSessionLog(dataDir: string, meetingUuid: string) {
       if (closed) return; // an event landing as the call ends must not crash the process
       stream.write(JSON.stringify({ receivedAt: Date.now(), ...e }) + '\n');
     },
-    close() { closed = true; stream.end(); },
+    /** Resolves once everything written so far is on disk. */
+    close(): Promise<void> {
+      closed = true;
+      return new Promise((resolve) => stream.end(() => resolve()));
+    },
   };
 }

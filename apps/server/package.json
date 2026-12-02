@@ -13,7 +13,9 @@
     "simulate": "tsx scripts/simulate.ts",
     "selftest": "tsx scripts/selftest.ts",
     "demo": "tsx scripts/demo.ts",
-    "replay": "tsx ../../eval/replay.ts"
+    "replay": "tsx ../../eval/replay.ts",
+    "learncheck": "tsx scripts/learncheck.ts",
+    "prepcheck": "tsx scripts/prepcheck.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.10.0",

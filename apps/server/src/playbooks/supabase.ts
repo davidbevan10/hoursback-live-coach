@@ -109,6 +109,19 @@ export class SupabasePlaybookSource implements PlaybookSource {
     return rows.map(toCandidate);
   }
 
+  /** The AI debrief from the HoursBack admin for this booking, if it was written after `since` (so it is about this call). */
+  async debriefFor(callId: string, since: Date): Promise<string | null> {
+    try {
+      const r = (
+        await this.pool.query(`select debrief, debrief_scores from prospect_calls where id = $1 and debrief_generated_at > $2`, [callId, since.toISOString()])
+      ).rows[0];
+      if (!r) return null;
+      return JSON.stringify({ scores: r.debrief_scores, debrief: r.debrief }).slice(0, 4000);
+    } catch {
+      return null;
+    }
+  }
+
   async load(callId: string): Promise<PlaybookBundle> {
     const call = (
       await this.pool.query(

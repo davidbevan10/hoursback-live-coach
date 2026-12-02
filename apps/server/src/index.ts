@@ -12,6 +12,9 @@ import { RtmsSource } from './sources/rtms.js';
 import type { TranscriptSource } from './sources/types.js';
 import { urlValidation, verifySignature } from './webhook.js';
 import { COACH_PAGE } from './web/page.js';
+import { reviewPage, reviewsListPage, tuningPage } from './web/review.js';
+import { FEEDBACK, Store, type Feedback } from './store.js';
+import { runTuning, weeklySlot } from './tuning.js';
 
 const START = ['meeting.rtms_started', 'webinar.rtms_started'];
 const STOP = ['meeting.rtms_stopped', 'webinar.rtms_stopped'];
@@ -21,6 +24,10 @@ export interface AppDeps {
   config?: Config;
   models?: { cue: CueModel; state: CueModel };
   playbooks?: PlaybookSource | null;
+  /** The review and learning database. null turns it off (tests). */
+  store?: Store | null;
+  /** Model for the post-call tuner (slow, thorough). */
+  tunerModel?: CueModel;
 }
 
 function defaultModels(cfg: Config) {
@@ -39,7 +46,26 @@ export function buildApp(depsOrSource: AppDeps | TranscriptSource = {}) {
       : cfg.databaseUrl
         ? new SupabasePlaybookSource(cfg.databaseUrl, cfg.matchWindowBeforeMin, cfg.matchWindowAfterMin)
         : null;
-  const hub = new Hub(cfg, models, playbooks);
+  let store: Store | null = null;
+  if (deps.store !== undefined) store = deps.store;
+  else {
+    try {
+      store = new Store(cfg.dataDir, cfg.hostName);
+    } catch (err) {
+      console.error(JSON.stringify({ msg: 'REVIEW STORE UNAVAILABLE', error: String(err).slice(0, 200) }));
+    }
+  }
+  const hub = new Hub(cfg, models, playbooks, store);
+  const tunerModel = deps.tunerModel ?? (cfg.anthropicKey ? new AnthropicModel(cfg.anthropicKey, cfg.stateModel, 180_000) : new StubModel());
+  if (store) {
+    // File any call logs not yet in the review database (calls from before this feature, or a crash mid-import).
+    try {
+      const n = store.importAll(hub.openLogs());
+      console.log(JSON.stringify({ msg: 'REVIEW STORE READY', imported: n, rulesVersion: store.rulesVersion(), activeRules: store.activeRules().length }));
+    } catch (err) {
+      console.error(JSON.stringify({ msg: 'REVIEW IMPORT FAILED', error: String(err).slice(0, 200) }));
+    }
+  }
 
   // Check the playbook database at boot so a bad login shows in the logs straight away. Supabase's
   // shared pooler caches credentials briefly after a password change and only refreshes them on a
@@ -299,7 +325,100 @@ export function buildApp(depsOrSource: AppDeps | TranscriptSource = {}) {
     }
   }
 
-  return Object.assign(app, { hub });
+  // ---- Post-call reviews and tuning ----
+  const noStore = (reply: any) => reply.code(503).type('text/plain').send('Review database unavailable.');
+  const pendingCount = () => (store ? store.proposals('proposed').length : 0);
+  let tuning: Promise<unknown> | null = null;
+  const tune = (trigger: string) => {
+    if (!store) return Promise.resolve({ error: 'Review database unavailable' });
+    if (!tuning) {
+      tuning = runTuning({ store, model: tunerModel, hostName: cfg.hostName, debriefs: playbooks as any, trigger })
+        .then((r) => {
+          console.log(JSON.stringify({ msg: 'TUNING RUN', trigger, proposals: r.proposals, error: (r as any).error }));
+          return r;
+        })
+        .finally(() => (tuning = null));
+    }
+    return tuning;
+  };
+
+  app.get('/reviews', { preHandler: guard }, async (_req, reply) => {
+    if (!store) return noStore(reply);
+    reply.header('cache-control', 'no-store').type('text/html').send(reviewsListPage(store.sessions(), pendingCount()));
+  });
+  app.get('/reviews/:id', { preHandler: guard }, async (req, reply) => {
+    if (!store) return noStore(reply);
+    const id = (req.params as { id: string }).id;
+    const s = store.session(id);
+    if (!s) return reply.code(404).type('text/plain').send('No such call.');
+    reply.header('cache-control', 'no-store').type('text/html').send(reviewPage(s, store.cues(id), store.turns(id), store.notes(id), pendingCount()));
+  });
+  app.post('/api/reviews/:id/feedback', { preHandler: guard }, async (req) => {
+    const id = (req.params as { id: string }).id;
+    const { json } = req.body as { json: { cueId?: string; label?: string | null } };
+    const label = json.label == null ? null : (FEEDBACK as string[]).includes(json.label) ? (json.label as Feedback) : undefined;
+    if (!store || !json.cueId || label === undefined) return { ok: false, error: 'Bad request' };
+    return { ok: store.setFeedback(id, String(json.cueId), label) };
+  });
+  app.post('/api/reviews/:id/notes', { preHandler: guard }, async (req) => {
+    const id = (req.params as { id: string }).id;
+    const { json } = req.body as { json: { text?: string } };
+    const text = String(json.text ?? '').trim();
+    if (!store || !text) return { ok: false, error: 'Write a note first' };
+    return { ok: store.addNote(id, text) };
+  });
+  app.get('/tuning', { preHandler: guard }, async (_req, reply) => {
+    if (!store) return noStore(reply);
+    const all = store.proposals();
+    reply
+      .header('cache-control', 'no-store')
+      .type('text/html')
+      .send(
+        tuningPage({
+          proposals: all.filter((p) => p.status === 'proposed'),
+          decided: all.filter((p) => p.status !== 'proposed'),
+          rules: store.allRules(),
+          decisions: store.decisions(),
+          runs: store.runs(),
+          metrics: store.metricsByVersion(),
+          newCalls: store.newSessionsSinceLastRun(),
+          version: store.rulesVersion(),
+        }),
+      );
+  });
+  app.post('/api/tune', { preHandler: guard }, async () => {
+    const r = (await tune('manual')) as { error?: string };
+    return r.error ? { ok: false, error: r.error } : { ok: true, ...r };
+  });
+  app.post('/api/proposals/:id/decide', { preHandler: guard }, async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const { json } = req.body as { json: { action?: string; note?: string | null } };
+    if (!store || !['approve', 'reject'].includes(json.action ?? '')) return { ok: false, error: 'Bad request' };
+    const r = store.decide(id, json.action as 'approve' | 'reject', json.note ? String(json.note).slice(0, 1000) : null);
+    if (r.ok) console.log(JSON.stringify({ msg: 'TUNING DECISION', proposal: id, action: json.action, rulesVersion: store.rulesVersion() }));
+    return r;
+  });
+  app.post('/api/rules/:id/retire', { preHandler: guard }, async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const { json } = req.body as { json: { note?: string | null } };
+    if (!store) return { ok: false, error: 'Review database unavailable' };
+    const ok = store.retireRule(id, json.note ? String(json.note).slice(0, 1000) : null);
+    return ok ? { ok } : { ok: false, error: 'Rule not active' };
+  });
+
+  // Weekly tuning: Monday morning, if there are new calls and no run in the last six days.
+  if (store && cfg.anthropicKey && !deps.store) {
+    setInterval(() => {
+      try {
+        const last = store!.lastRun();
+        if (weeklySlot() && (!last || Date.now() - last.created_at > 6 * 86_400_000) && store!.newSessionsSinceLastRun() > 0 && hub.activeCount === 0) void tune('weekly');
+      } catch (err) {
+        console.error('weekly tuning check failed', String(err).slice(0, 200));
+      }
+    }, 30 * 60_000).unref();
+  }
+
+  return Object.assign(app, { hub, store });
 }
 
 if (process.argv[1]?.endsWith('index.ts') || process.argv[1]?.endsWith('index.js')) {

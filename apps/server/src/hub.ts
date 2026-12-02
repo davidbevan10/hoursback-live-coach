@@ -4,6 +4,8 @@ import type { CueModel } from './engine/model.js';
 import { CoachSession, summary, type SessionEvent } from './engine/session.js';
 import type { CallCandidate, CallStage, CallType, PlaybookBundle, PlaybookSource } from './playbooks/source.js';
 import type { CoachEvent } from './sources/types.js';
+import type { Feedback, Store } from './store.js';
+import path from 'node:path';
 
 type Listener = (event: string, data: unknown) => void;
 
@@ -82,6 +84,7 @@ export class Hub {
     private cfg: Config,
     private models: { cue: CueModel; state: CueModel },
     private playbooks: PlaybookSource | null,
+    private store: Store | null = null,
   ) {}
 
   get activeCount() {
@@ -164,6 +167,13 @@ export class Hub {
         ? { ...EMPTY_BUNDLE(), warnings: ['Loading the playbook for this booking...'] }
         : { ...EMPTY_BUNDLE(), warnings: ['Playbook database not connected (HOURSBACK_DB_URL not set) - generic framework only.'] });
 
+    // What the coach has learned from past reviews applies from the start of each call.
+    let learned;
+    try {
+      learned = this.store?.learned();
+    } catch (err) {
+      console.error('learned rules unavailable', String(err).slice(0, 200));
+    }
     const live: Live = {
       streamId,
       meetingUuid,
@@ -180,12 +190,13 @@ export class Hub {
         stateModel: this.models.state,
         hostName: this.cfg.hostName,
         cueRate: this.cfg.cueRate,
+        learned,
         onEvent: (ev) => this.onSessionEvent(streamId, ev),
       }),
     };
     this.sessions.set(streamId, live);
     this.currentId = streamId;
-    log.write({ kind: 'coach_start', cueRate: this.cfg.cueRate, cueModel: this.models.cue.id, stateModel: this.models.state.id });
+    log.write({ kind: 'coach_start', cueRate: this.cfg.cueRate, cueModel: this.models.cue.id, stateModel: this.models.state.id, rulesVersion: learned?.version ?? 0, learnedRules: learned?.text ? learned.text.split('\n## ').length : 0 });
     this.broadcast('snapshot', this.snapshot());
 
     if (!bundleOverride && this.playbooks) {
@@ -233,7 +244,15 @@ export class Hub {
     void live.session.settle().finally(() => {
       live.log.write({ kind: 'coach_end', cues: live.session.cues.length, feedback: live.feedback });
       console.log(JSON.stringify({ msg: 'COACH SESSION END', streamId, minutes: +((Date.now() - live.startedAt) / 60000).toFixed(1), stats: live.stats, feedback: Object.values(live.feedback), bundle: live.session.bundle.callId ? 'booking' : 'none' }));
-      live.log.close();
+      // File the call for review once the log is on disk. A stream where nobody spoke is skipped.
+      return live.log.close().then(() => {
+        if (!this.store) return;
+        try {
+          this.store.importLog(live.log.file);
+        } catch (err) {
+          console.error('review import failed', String(err).slice(0, 200));
+        }
+      });
     });
     if (streamId === this.currentId) this.broadcast('ended', { streamId });
     // Keep ended sessions for an hour so the page can still show the last call.
@@ -248,6 +267,8 @@ export class Hub {
     if (!live) return false;
     live.feedback[cueId] = label;
     live.log.write({ kind: 'cue_feedback', cueId, label });
+    // After the call the log is closed, so a late rating goes straight to the review record.
+    if (live.ended) this.store?.setFeedback(this.sessionIdOf(live), cueId, label as Feedback);
     this.broadcast('feedback', { cueId, label });
     return true;
   }
@@ -275,6 +296,15 @@ export class Hub {
     live.log.write({ kind: 'call_picked', callId, callType: bundle.callType, stage: bundle.stage });
     this.broadcast('snapshot', this.snapshot());
     return true;
+  }
+
+  sessionIdOf(live: Live) {
+    return path.basename(live.log.file, '.jsonl');
+  }
+
+  /** Log files of calls still running, so the boot import leaves them alone. */
+  openLogs() {
+    return new Set([...this.sessions.values()].filter((s) => !s.ended).map((s) => s.log.file));
   }
 
   async recentCalls(): Promise<CallCandidate[]> {

@@ -59,6 +59,7 @@ export const COACH_PAGE = /* html */ `<!doctype html>
 <header>
   <span><span class="dot" id="dot"></span><span class="who" id="who">Waiting for a Zoom call</span></span>
   <span class="muted" id="playbook"></span>
+  <span class="muted" style="margin-left:auto"><a href="/reviews" style="color:inherit">Call reviews</a> · <a href="/tuning" style="color:inherit">Tuning</a></span>
   <span class="muted" id="model"></span>
 </header>
 <main>

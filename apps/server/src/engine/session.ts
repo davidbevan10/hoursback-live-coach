@@ -1,4 +1,4 @@
-import { CUE_RATES, type CueRate } from '../config.js';
+import { CUE_RATES, type CueRate, type RateSettings } from '../config.js';
 import { headingsOf } from '../playbooks/html.js';
 import { layer1Text, type PlaybookBundle } from '../playbooks/source.js';
 import type { CueModel } from './model.js';
@@ -33,7 +33,7 @@ export type SessionEvent =
   | { kind: 'turn'; turn: Turn }
   | { kind: 'cue'; cue: ShownCue }
   | { kind: 'state'; state: CallState }
-  | { kind: 'eval'; at: number; outcome: 'none' | 'below_threshold' | 'invalid' | 'no_ref' | 'duplicate' | 'shown' | 'error'; detail?: string; latencyMs?: number; triggeredBy: Trigger }
+  | { kind: 'eval'; at: number; outcome: 'none' | 'below_threshold' | 'invalid' | 'no_ref' | 'duplicate' | 'shown' | 'error'; detail?: string; latencyMs?: number; triggeredBy: Trigger; /** The cue the model wanted, when it was held back. Kept for the post-call review. */ cue?: Cue }
   | { kind: 'bundle'; bundle: Pick<PlaybookBundle, 'callId' | 'label' | 'callType' | 'stage' | 'sector' | 'warnings'> & { playbookTitle: string | null } };
 
 /** Words that justify evaluating early, inside the cooldown (brief, section 5). */
@@ -43,7 +43,15 @@ const WINDOW_MS = 90_000;
 const MIN_PROSPECT_WORDS = 6;
 const STATE_EVERY_MS = 45_000;
 
+/** What the coach has learned from David's reviews: approved rules (prompt text) and rate tweaks. */
+export interface Learned {
+  version: number;
+  text: string;
+  rates: Partial<Record<CueRate, Partial<RateSettings>>>;
+}
+
 export interface SessionDeps {
+  learned?: Learned;
   cueModel: CueModel;
   stateModel: CueModel;
   hostName: string;
@@ -77,9 +85,14 @@ export class CoachSession {
     this.cueRate = deps.cueRate;
     this.startedAt = this.now();
     this.bundle = bundle;
-    this.blocks = systemBlocks(bundle, deps.hostName);
+    this.blocks = systemBlocks(bundle, deps.hostName, deps.learned?.text);
     this.headings = headingsOf(this.blocks.grounding);
     this.groundingNorm = norm(this.blocks.grounding);
+  }
+
+  /** The cue-rate settings, with any approved tweaks on top. */
+  private rate(): RateSettings {
+    return { ...CUE_RATES[this.cueRate], ...(this.deps.learned?.rates?.[this.cueRate] ?? {}) };
   }
 
   private now() {
@@ -89,7 +102,7 @@ export class CoachSession {
   /** Swap the grounding mid-call (David picked a different booking or call type on the page). */
   setBundle(bundle: PlaybookBundle) {
     this.bundle = bundle;
-    this.blocks = systemBlocks(bundle, this.deps.hostName);
+    this.blocks = systemBlocks(bundle, this.deps.hostName, this.deps.learned?.text);
     this.headings = headingsOf(this.blocks.grounding);
     this.groundingNorm = norm(this.blocks.grounding);
     this.deps.onEvent({ kind: 'bundle', bundle: summary(bundle) });
@@ -120,7 +133,7 @@ export class CoachSession {
       this.stateInFlight = this.updateState().finally(() => (this.stateInFlight = null));
     }
 
-    const r = CUE_RATES[this.cueRate];
+    const r = this.rate();
     const since = now - this.lastEvalAt;
     const elapsedMin = (now - this.startedAt) / 60_000;
     const words = turn.text.split(/\s+/).length;
@@ -186,17 +199,17 @@ export class CoachSession {
         this.deps.onEvent({ kind: 'eval', at, outcome: 'none', latencyMs: res.latencyMs, triggeredBy });
         return;
       }
-      if (cue.confidence < CUE_RATES[this.cueRate].minConfidence) {
-        this.deps.onEvent({ kind: 'eval', at, outcome: 'below_threshold', detail: `${cue.confidence} ${cue.headline}`, latencyMs: res.latencyMs, triggeredBy });
+      if (cue.confidence < this.rate().minConfidence) {
+        this.deps.onEvent({ kind: 'eval', at, outcome: 'below_threshold', detail: `${cue.confidence} ${cue.headline}`, latencyMs: res.latencyMs, triggeredBy, cue });
         return;
       }
       if (!refExists(cue.playbook_ref, this.headings, this.groundingNorm)) {
-        this.deps.onEvent({ kind: 'eval', at, outcome: 'no_ref', detail: cue.playbook_ref, latencyMs: res.latencyMs, triggeredBy });
+        this.deps.onEvent({ kind: 'eval', at, outcome: 'no_ref', detail: cue.playbook_ref, latencyMs: res.latencyMs, triggeredBy, cue });
         return;
       }
       const dup = this.cues.find((c) => isRepeat(c, cue, this.now()));
       if (dup) {
-        this.deps.onEvent({ kind: 'eval', at, outcome: 'duplicate', detail: `${cue.headline} ~ ${dup.headline}`, latencyMs: res.latencyMs, triggeredBy });
+        this.deps.onEvent({ kind: 'eval', at, outcome: 'duplicate', detail: `${cue.headline} ~ ${dup.headline}`, latencyMs: res.latencyMs, triggeredBy, cue });
         return;
       }
       const shown: ShownCue = {

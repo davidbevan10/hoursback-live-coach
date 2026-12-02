@@ -24,9 +24,10 @@ export interface CueModel {
 /** Claude with the rules + playbook blocks marked for prompt caching. */
 export class AnthropicModel implements CueModel {
   private client: Anthropic;
-  constructor(apiKey: string, readonly id: string) {
+  constructor(apiKey: string, readonly id: string, timeoutMs = 12_000) {
     // A hung call blocks every later cue, so fail fast: one cue arriving late is worth nothing.
-    this.client = new Anthropic({ apiKey, timeout: 12_000, maxRetries: 1 });
+    // (The post-call tuner is the exception and passes a longer timeout.)
+    this.client = new Anthropic({ apiKey, timeout: timeoutMs, maxRetries: 1 });
   }
 
   /** Some models (Sonnet 5.5) refuse `thinking: disabled` and ask for `between_tools`, which also means no thinking here. The first refusal switches this instance for good. */

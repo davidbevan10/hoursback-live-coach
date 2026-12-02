@@ -13,7 +13,7 @@ const playbooks: PlaybookSource & { recent: () => Promise<any[]> } = {
   load: async (id) => ({ callId: id, label: id === ID_A ? 'Jane Doe - Acme' : 'Nearest booking', callType: 'sme_discovery', stage: 'first', prospectPlaybook: null, prospectContext: '', sector: null, warnings: [] }),
 };
 const source = { start: async () => {}, stop: async () => {}, on: () => {} } as any;
-const app = buildApp({ source, playbooks, models: { cue: new StubModel(), state: new StubModel() }, config: { ...loadConfig(), coachToken: 'tok', zoomWebhookSecret: '' } as any });
+const app = buildApp({ source, playbooks, store: null, models: { cue: new StubModel(), state: new StubModel() }, config: { ...loadConfig(), coachToken: 'tok', zoomWebhookSecret: '' } as any });
 const h = { cookie: 'coach_key=tok', 'content-type': 'application/json' };
 
 // 1. Booking list works with no call.
